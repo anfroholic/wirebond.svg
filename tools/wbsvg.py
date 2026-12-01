@@ -20,7 +20,8 @@ wirebond is another name for this package: `import wirebond` and the wirebond co
     a.query("wire", profile="PWR20") # match on any wb: attribute, as the file spells it
     a.bondlist()                     # rows for a bonder: die-centred, y up, z up, um
     a.table("profiles")              # each loop profile, how many wires use it, their spans and heights
-    a.check()                        # consistency checks on any file, and drc.py's design rules where it can
+    a.check()                        # consistency checks, and wbsvg.drc's design rules, on any number of die
+    a.seal                           # "intact" if the file wasn't changed after it was written; a.seal_report() has the digests
 
 Or from a shell:
 
@@ -29,7 +30,8 @@ Or from a shell:
     wbsvg table board.wb.svg nets
     wbsvg query board.wb.svg wire net=VSS
     wbsvg check board.wb.svg
-    wbsvg place board.wb.svg                  # how far the die can move or turn before a check fails
+    wbsvg seal board.wb.svg                   # was it changed since it was written? Its SHA-256 digests; exits 1 unless intact
+    wbsvg place board.wb.svg                  # how far each die can move or turn before a check fails
     wbsvg export board.wb.svg out             # out.bondlist.csv, out.fiducials.csv, out.dxf (needs ezdxf)
 
 Lengths are um, as in the file. Board coordinates are the file's: x right, y down, from the board's top-left corner.
@@ -41,7 +43,6 @@ from __future__ import annotations
 
 import csv
 import hashlib
-import io
 import json
 import math
 import os
@@ -132,6 +133,21 @@ def seal_check(root):
         return "none"
     D, G = seal_digests(root)
     return "data changed" if d != D else "drawing changed" if g != G else "intact"
+
+
+SEAL_MEANS = {"intact": "not changed since it was written",
+              "none": "the file has no seal, so a change can't be found",
+              "drawing changed": "the drawing was changed after the file was written, but not its data",
+              "data changed": "the data was changed after the file was written"}
+
+
+def seal_report(root):
+    """The seal in full, for showing: seal, as seal_check() gives it, and for data and drawing the SHA-256 the file
+    was written with (None if it has none) and the one its content gives now. They're equal where nothing changed."""
+    D, G = seal_digests(root)
+    return dict(seal=seal_check(root),
+                data=dict(written=root.get(f"{{{WB}}}{_SEAL[0]}"), now=D),
+                drawing=dict(written=root.get(f"{{{WB}}}{_SEAL[1]}"), now=G))
 
 
 # ---- geometry -----------------------------------------------------------------------------------------------------
@@ -356,6 +372,7 @@ class Die(_Base):
     attrs: dict = field(default_factory=dict, repr=False)
     title: str = field(default="", repr=False)
     _m: Matrix = _field()
+    _art: str = _field()   # the href of its artwork, if it has any: decoration, kept so wbsvg.drc can write the file again
 
     @property
     def z_top(self):
@@ -485,6 +502,7 @@ class Fiducial(_Base):
     in_board_view: bool = False
     attrs: dict = field(default_factory=dict, repr=False)
     title: str = field(default="", repr=False)
+    _geom: dict = _field()   # its shape as written, in its own coordinates, for wbsvg.drc; None if it isn't one the spec allows
 
 
 @dataclass(kw_only=True)
@@ -628,7 +646,7 @@ class Assembly:
         self.board_top = sub.top if sub else 0.0
 
         # the board
-        outs = [e for e in K("outline") if not self._up(e, "die")]
+        outs = [e for e in K("outline") if self._up(e, "die") is None]
         outs.sort(key=lambda e: self._up(e, "board") is not None)   # the bond diagram's own before the board view's
         self.board = None
         if outs:
@@ -651,6 +669,8 @@ class Assembly:
             d = Die(name=name, gds_cell=self._a(g, "gds-cell"), pad_layer=self._a(g, "pad-layer"), w=w, h=h, x=M[4], y=M[5],
                     rotation=M.rotation, cx=0.0, cy=0.0, z_bottom=lay.z if lay else None, thickness=lay.thickness if lay else None,
                     attach=att.thickness if att else None, _m=M, **self._meta(g))
+            art = next(g.iter(f"{{{SVG}}}image"), None)
+            d._art = art.get("href") if art is not None and art.get("href") else None
             d.cx, d.cy = d.to_board(w / 2, h / 2)
             for e in g.iter():
                 if self._a(e, "kind") == "pad":
@@ -689,7 +709,7 @@ class Assembly:
             self.fiducials.append(Fiducial(name=self._a(e, "name"), frame=self._a(dg, "name") if dg is not None else "board",
                                            role=self._a(e, "role") or "align", datum=self._a(e, "datum"), shape=_local(e),
                                            bbox=(x0, y0, x1, y1), fx=fx, fy=fy, x=x, y=y, in_board_view=self._up(e, "board") is not None,
-                                           **self._meta(e)))
+                                           _geom=_geom(e), **self._meta(e)))
 
         self.parts = []
         for e in K("part"):
@@ -975,8 +995,8 @@ class Assembly:
     def check(self, rules=True) -> Report:
         """Check the file. These run on any file: names are unique, every wire's ends name a pad, land and profile that
         exist, each bond lies on what it names, nets agree where named, and stroke-width is the profile's diameter.
-        With rules=True and a file drc.py reads (one die, not turned, wires to lands), drc.py's design rules run too:
-        loop clearances, wire gap, glob top, fiducials and placement tolerance. Those need lxml."""
+        With rules=True, wbsvg.drc's design rules run too, on any number of die, turned or stacked: loop clearances,
+        wire gap, glob top, fiducials and placement tolerance. Those need lxml."""
         r = Report()
         level, say = SEAL_SAYS.get(self.seal, (None, None))
         if say:
@@ -1003,17 +1023,19 @@ class Assembly:
         full = False
         if rules and refs_ok and not r.errors:
             full = self._drc_check(r)
-        if not full and refs_ok:
+        if refs_ok:
             renamed = []
             for w in self.wires:
                 p, t, pr = self.source(w), self.target(w), self._profiles[w.profile]
+                if w.to_kind == "die" and p.net and t.net and p.net != t.net:
+                    renamed.append(f"{w.name} {p.net}={t.net}")
+                if full:   # drc has checked the rest
+                    continue
                 if not p.contains(w.x1, w.y1):
                     r.errors.append(f"{w.name}: first bond off pad {w.from_}")
                 if not t.contains(w.x2, w.y2):
                     r.errors.append(f"{w.name}: second bond off {'pad' if w.to_kind == 'die' else 'land'} {w.to}")
                 if w.to_kind == "die":   # each die names its nets in its own GDS, so the two ends may differ; the wire joins them
-                    if p.net and t.net and p.net != t.net:
-                        renamed.append(f"{w.name} {p.net}={t.net}")
                     if w.net and w.net not in (p.net, t.net) and p.net and t.net:
                         r.errors.append(f"{w.name}: net {w.net} is neither end's ({p.net}, {t.net})")
                 elif len({x for x in (w.net, p.net, t.net) if x}) > 1:
@@ -1022,24 +1044,22 @@ class Assembly:
                     r.errors.append(f"{w.name}: stroke-width != profile diameter")
             if renamed:
                 r.notes.append(f"{len(renamed)} die-to-die wire(s) join nets named differently on each die: " + ", ".join(renamed))
-            r.metrics.update(wires=len(self.wires), pads=len(self.pads), lands=len(self.lands))
+            if not full:
+                r.metrics.update(wires=len(self.wires), pads=len(self.pads), lands=len(self.lands))
         r.full = full
         return r
 
     def _drc_check(self, r):
-        if len(self.dies) != 1 or abs(self.dies[0].rotation) > 1e-9 or any(w.to_kind != "land" for w in self.wires):
-            r.notes.append("design rules not run: drc.py reads one die, not turned, with wires to lands; consistency checks ran")
-            return False
         try:
             drc = _drc()
         except ImportError as e:
             r.notes.append(f"design rules not run: drc.py couldn't be imported ({e}); consistency checks ran")
             return False
         try:
-            m = drc.rd(io.BytesIO(self._data))
+            m = drc.model(self)
             m.pop("seal", None)   # check() has reported it already
             res, errs = drc.check(m)
-        except Exception as e:   # drc.py stops on what it can't read; say so, and fall back
+        except Exception as e:   # drc stops on what it can't read; say so, and fall back
             r.notes.append(f"design rules not run: drc.py stopped ({type(e).__name__}: {e}); consistency checks ran")
             return False
         r.errors += errs
@@ -1072,7 +1092,21 @@ class Assembly:
             L.append(f"placement tolerance on {t.applies_to}: {t.char} {_n(t.tol)} um {t.modifier} | {' | '.join(t.datums)}")
         if self.rules:
             L.append("rules: " + ", ".join(f"{k} {_n(v)} um" for k, v in self.rules.items()))
-        L.append(f"seal: {self.seal}")
+        L.append(self.seal_text())
+        return "\n".join(L)
+
+    def seal_report(self):
+        """The seal with its SHA-256 digests: dict(seal, data=dict(written, now), drawing=dict(written, now))."""
+        return seal_report(self._root)
+
+    def seal_text(self):
+        """The seal as a few lines to print: what it says, then each digest, and what the file was written with where
+        that differs."""
+        s = self.seal_report()
+        L = [f"seal: {s['seal']}: {SEAL_MEANS[s['seal']]}"]
+        for k in ("data", "drawing"):
+            w, n = s[k]["written"], s[k]["now"]
+            L.append(f"  {k + ' sha256':<15} {n}" + ("" if w == n else "  (not sealed)" if not w else f"\n  {'  written as':<15} {w}"))
         return "\n".join(L)
 
     def __repr__(self):
@@ -1091,6 +1125,22 @@ def _title(e):
 def _f(e, k, default=0.0):
     v = e.get(k)
     return float(v) if v not in (None, "") else default
+
+
+def _geom(e):
+    """A fiducial's shape as written, in its own coordinates: a circle, a rect, a path, or a group of those. None for
+    anything else."""
+    k = _local(e)
+    if k == "circle":
+        return dict(shape="circle", x=_f(e, "cx"), y=_f(e, "cy"), d=2 * _f(e, "r"))
+    if k == "rect":
+        return dict(shape="rect", x=_f(e, "x"), y=_f(e, "y"), w=_f(e, "width"), h=_f(e, "height"))
+    if k == "path":
+        return dict(shape="path", path=e.get("d"))
+    if k == "g":
+        parts = [_geom(c) for c in e if _local(c) in ("circle", "rect", "path", "g")]
+        return None if any(p is None for p in parts) else dict(shape="g", parts=parts)
+    return None
 
 
 def _num(v):
@@ -1181,29 +1231,38 @@ def main(argv=None):
     s.add_argument("file"); s.add_argument("kind"); s.add_argument("where", nargs="*", help="key=value; a value can be a|b|c")
     s = sub.add_parser("check", help="consistency checks, and the design rules where drc can read the file")
     s.add_argument("file"); s.add_argument("--json", action="store_true")
-    s = sub.add_parser("place", help="how far the die can move or turn before a check fails (one die, not turned)")
+    s = sub.add_parser("seal", help="was the file changed after it was written? Prints its SHA-256 digests; exits 1 unless intact")
+    s.add_argument("file"); s.add_argument("--json", action="store_true")
+    s = sub.add_parser("place", help="how far each die can move or turn before a check fails")
     s.add_argument("file"); s.add_argument("--dirs", type=int, default=72, help="directions to try (default 72)")
     s = sub.add_parser("export", help="BASE.bondlist.csv, BASE.fiducials.csv and the 3D wires as BASE.dxf (needs ezdxf)")
     s.add_argument("file"); s.add_argument("base")
+    try:
+        from .build import add_commands   # build and kit need the rest of the package, so not when run as one file
+    except ImportError:
+        add_commands = None
+    if add_commands: add_commands(sub)
     a = p.parse_args(argv)
-    if a.cmd in ("place", "export"):   # drc's own reader: one die, not turned, wires to lands
-        try:
-            drc = _drc()
-            m = drc.rd(a.file)
-        except Exception as e:
-            print(f"{p.prog}: {a.file}: {e}", file=sys.stderr)
-            return 2
-        if a.cmd == "place":
-            print(json.dumps(drc.place_limit(m, a.dirs), indent=2))
-        else:
-            drc.export(m, a.base)
-            print("wrote", a.base + ".bondlist.csv", a.base + ".dxf")
-        return 0
+    if getattr(a, "run", None): return a.run(a)
     try:
         asm = load(a.file)
     except (OSError, WirebondError) as e:
         print(f"{p.prog}: {a.file}: {e}", file=sys.stderr)
         return 2
+    if a.cmd in ("place", "export"):   # wbsvg.drc, on what this reader read
+        try:
+            drc = _drc()
+            m = drc.model(asm)
+        except Exception as e:
+            print(f"{p.prog}: {a.file}: {e}", file=sys.stderr)
+            return 2
+        if a.cmd == "place":
+            L = drc.place_limits(m, a.dirs)
+            print(json.dumps(next(iter(L.values())) if len(L) == 1 else L, indent=2))   # by die, when there are several
+        else:
+            drc.export(m, a.base)
+            print("wrote", a.base + ".bondlist.csv", a.base + ".dxf")
+        return 0
 
     def out_to(path):
         return open(path, "w", newline="", encoding="utf-8") if path else sys.stdout
@@ -1235,6 +1294,9 @@ def main(argv=None):
         r = asm.check()
         print(json.dumps(r.to_dict(), indent=1) if a.json else str(r))
         return 1 if r.errors else 0
+    elif a.cmd == "seal":
+        print(json.dumps(asm.seal_report(), indent=1) if a.json else asm.seal_text())
+        return 0 if asm.seal == "intact" else 1
     return 0
 
 

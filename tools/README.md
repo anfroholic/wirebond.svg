@@ -21,7 +21,7 @@ The tools here read that data back out: the bond list, the nets, the loop profil
 | Script | What it does | Needs |
 |---|---|---|
 | [wbsvg.py](https://github.com/anfroholic/wirebond.svg/blob/main/tools/wbsvg.py) | The library: reads any `.wb.svg` into Python objects you can query, and writes tables: `info`, `bondlist`, `table`, `query`, `json`, `check`, `place`, `export` | nothing to read; `lxml` for `check`, `place`, `export` |
-| [drc.py](https://github.com/anfroholic/wirebond.svg/blob/main/tools/drc.py) | The design rule checker and reference writer that `wbsvg.py` uses: `check`, `place`, `export` | `lxml`; `ezdxf` for `export` |
+| [drc.py](https://github.com/anfroholic/wirebond.svg/blob/main/tools/drc.py) | The design rule checker and reference writer that `wbsvg.py` uses: `check`, `place`, `export`. It reads files with `wbsvg.py` | `wbsvg.py` beside it; `lxml`; `ezdxf` for `export` |
 
 Wire Bond Bench doesn't run these. It has its own checks, in JavaScript, and reads and writes the same files.
 
@@ -32,7 +32,7 @@ pip install wbsvg               # the wbsvg command, and import wbsvg
 pip install "wbsvg[dxf]"        # also ezdxf, for wbsvg export's 3D DXF
 ```
 
-Or don't install anything. Each script is one file: copy it out and run it. `wbsvg.py` needs `drc.py` beside it only for `check`, `place` and `export`. With [uv](https://docs.astral.sh/uv/), `uv run tools/wbsvg.py info board.wb.svg` fetches what the script's header lists.
+Or don't install anything. Each script is one file: copy it out and run it. `wbsvg.py` needs `drc.py` beside it only for `check`, `place` and `export`, and `drc.py` always needs `wbsvg.py` beside it, because it reads files with it. So copy the two together. With [uv](https://docs.astral.sh/uv/), `uv run tools/wbsvg.py info board.wb.svg` fetches what the script's header lists.
 
 ## From the shell
 
@@ -44,8 +44,9 @@ wbsvg table board.wb.svg profiles                # also: wires pads lands nets d
 wbsvg query board.wb.svg wire "net=VSS|VDD"      # elements whose wb: attributes match, one JSON per line
 wbsvg json board.wb.svg > board.json             # everything read, as JSON
 wbsvg check board.wb.svg                         # exits 1 on an error
+wbsvg seal board.wb.svg                          # was it changed since it was written? Its SHA-256 digests; exits 1 unless intact
 
-wbsvg place board.wb.svg                         # how far the die can move or turn before a check fails
+wbsvg place board.wb.svg                         # how far each die can move or turn before a check fails
 wbsvg export board.wb.svg out                    # out.bondlist.csv, out.fiducials.csv, out.dxf
 ```
 
@@ -82,6 +83,7 @@ a.table("profiles")                                # per profile: wires using it
 r = a.check()                                      # Report: errors, warnings, notes, metrics
 r.ok, r.errors
 a.seal                                             # "intact", "drawing changed", "data changed" or "none"
+a.seal_report()                                    # that, with the SHA-256 digests: as written, and as the file gives now
 
 a.to_json()                                        # everything, as JSON
 ```
@@ -109,11 +111,13 @@ Every object also has `attrs`, its `wb:` attributes exactly as written, and `tit
 
 Every file `drc.py` or Wire Bond Bench writes is sealed: two SHA-256 digests on the root, `wb:data-sha256` over the data and `wb:drawing-sha256` over everything drawn ([SPEC.md, Seal](https://github.com/anfroholic/wirebond.svg/blob/main/SPEC.md#seal-draft)). Both `check`s compare them with the file. If the data has changed since it was written, by hand or in Inkscape, that's an error. If only the drawing has changed, such as a label, hover text or a colour, that's a warning. If there's no seal, there's a note. Opening and saving in Inkscape without a change keeps the seal.
 
+`wbsvg seal board.wb.svg` checks only that. It prints `seal: intact`, `drawing changed`, `data changed` or `none`, then both digests, and exits 0 only when the seal is intact. Where a file was changed, it shows each digest as the file gives it now and as it was written. `wbsvg info` ends with the same lines, and `a.seal_report()` gives them in Python.
+
 To seal a file you wrote some other way, use `drc.seal("board.wb.svg")`. It adds the two attributes to the root tag and leaves everything else as it was. The seal catches edits made in good faith, not deliberate ones: anyone can reseal a file.
 
 Lengths are µm. Board coordinates are the file's: x right, y down, from the board's top-left corner. Pad coordinates are the die's own, as in its GDS, with y up. z is up from the top of the board.
 
-`wbsvg.py` reads several dies, a turned die and die-to-die wires, as Wire Bond Bench writes them. `drc.py` reads one die, not turned. So `check()` runs the consistency checks on any file, and runs `drc.py`'s design rules too when `drc.py` can read the file. Its notes say which.
+`wbsvg.py` reads several dies, a turned die, stacked die and die-to-die wires, as Wire Bond Bench writes them. `drc.py` reads files through it, so its design rules, `place` and `export` take all of those too. With several die, `place` gives each die's limits by name.
 
 ## Adding a script
 
@@ -121,7 +125,7 @@ So that each script stays usable on its own:
 
 - **One file**, run as `python tools/<name>.py`. It takes files as arguments and never reaches into the rest of the repo.
 - **Its dependencies go in a header** at the top, the [inline script metadata](https://packaging.python.org/en/latest/specifications/inline-script-metadata/) that `uv run` and `pipx run` read. Copy the one at the top of `drc.py`.
-- **It imports only** the standard library, what its header lists, and `drc.py` from this folder. A script that imports `drc` lists `lxml` in its own header too.
+- **It imports only** the standard library, what its header lists, and the other scripts in this folder, `drc.py` and `wbsvg.py`. A script that imports `drc` lists `lxml` in its own header too, and needs `wbsvg.py` beside it.
 - **`main(argv)` returns the exit code**, and `if __name__ == "__main__": sys.exit(main())` calls it. That way a script, a test or another tool can run it without starting a new process.
 - **Say in its docstring** what it does and how to run it, and add it to the table above.
 - **To ship it in the package**, copy it into [python/src/wbsvg/](https://github.com/anfroholic/wirebond.svg/tree/main/python/src/wbsvg) as a module of the wbsvg package.

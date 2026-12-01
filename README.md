@@ -149,6 +149,7 @@ wbsvg info examples/example.wb.svg
 wbsvg bondlist examples/example.wb.svg -o bonds.csv      # one row per wire, for a bonder
 wbsvg query examples/example.wb.svg wire net=VSS         # wires whose wb:net is VSS
 wbsvg check examples/example.wb.svg
+wbsvg seal examples/example.wb.svg                       # was it changed since it was written? Its SHA-256 digests
 ```
 
 ```python
@@ -159,7 +160,7 @@ a.query("wire", to_kind="die")    # the die-to-die wires
 a.net("VSS").pads                 # every pad on VSS
 ```
 
-[tools/](tools) holds the same Python as single files, `wbsvg.py` and `drc.py`, that you can copy out and run without installing. [tools/README.md](tools/README.md) has the whole API. `drc.py` is the reference checker the app runs: `check`, `place` (how far the die can move before a check fails) and `export` (bondlist, fiducials and 3D DXF). It reads one die, not turned. `wbsvg` reads every example, and runs `drc.py`'s design rules where `drc.py` can read the file.
+[tools/](tools) holds the same Python as single files, `wbsvg.py` and `drc.py`, that you can copy out and run without installing. Copy the two together. [tools/README.md](tools/README.md) has the whole API. `drc.py` is the reference design rule checker: `check`, `place` (how far each die can move or turn before a check fails) and `export` (bondlist, fiducials and 3D DXF). It reads files through `wbsvg.py`, so both take every example: several die, a turned die and stacked die.
 
 ## Learning
 
